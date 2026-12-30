@@ -115,12 +115,10 @@ body {
 		<script>
 (function () {
 	'use strict';
-	// Dimensiones reales del viewport (sin pasar por los getters de abajo).
+	// Viewport de layout real (el que usa CSS y getBoundingClientRect).
+	// No visualViewport: en Safari iOS difiere por la barra del navegador
+	// y descuadraba los toques.
 	function realSize() {
-		var vv = window.visualViewport;
-		if (vv && vv.width && vv.height) {
-			return { w: vv.width, h: vv.height };
-		}
 		var de = document.documentElement;
 		return { w: de.clientWidth, h: de.clientHeight };
 	}
@@ -156,73 +154,132 @@ body {
 		});
 	}
 
-	// Remapeo de entrada a la vista rotada 90 grados (sentido horario).
-	// Pantalla vertical real W x H; el lienzo horizontal mide H x W y al
-	// rotarlo, el punto del lienzo (u, v) se ve en pantalla en
-	// (W - v, u). Godot calcula la posicion como
-	// (clientX - rect.x) * canvas.width / rect.width, con rect = pantalla
-	// completa vertical; despejando, el clientX/Y virtual que le damos es:
-	//   clientX' = clientY * W / H
-	//   clientY' = (W - clientX) * H / W
-	function mapPoint(x, y, s) {
-		return { x: y * s.w / s.h, y: (s.w - x) * s.h / s.w };
+	// Entrada en la vista rotada 90 grados (sentido horario).
+	// En Safari iOS NO se pueden reescribir clientX/clientY de los objetos
+	// Touch nativos (defineProperty falla en silencio), asi que el toque
+	// llegaba a Godot con coordenadas verticales y JUGAR no respondia.
+	// Solucion: interceptar el evento, detenerlo y reenviar al canvas un
+	// evento sintetico con las coordenadas ya remapeadas.
+	// El mapeo sale del rectangulo real del canvas: Godot calcula
+	//   x = (clientX - rect.x) * canvas.width / rect.width
+	// y el punto (u, v) del lienzo sin rotar se ve en pantalla en
+	//   (centroX - (v - altoCSS/2), centroY + (u - anchoCSS/2))
+	// Despejando el clientX/clientY virtual que Godot necesita:
+	function mapPoint(sx, sy, rect) {
+		var cssW = rect.height; // ancho CSS sin rotar
+		var cssH = rect.width;  // alto CSS sin rotar
+		var cx = rect.x + rect.width / 2;
+		var cy = rect.y + rect.height / 2;
+		var u = (sy - cy) + cssW / 2;
+		var v = cssH / 2 - (sx - cx);
+		return {
+			x: rect.x + u * cssH / cssW,
+			y: rect.y + v * cssW / cssH,
+		};
 	}
-	function setProp(obj, name, value) {
+	function canvasRect() {
+		var c = document.getElementById('canvas');
+		if (!c) { return null; }
+		var r = c.getBoundingClientRect();
+		// Solo remapear si el canvas esta rotado (rect vertical).
+		if (!r.width || r.width >= r.height) { return null; }
+		return { canvas: c, rect: r };
+	}
+	function makeTouch(t, rect, target) {
+		var p = mapPoint(t.clientX, t.clientY, rect);
+		return new Touch({
+			identifier: t.identifier,
+			target: target,
+			clientX: p.x,
+			clientY: p.y,
+			pageX: p.x + window.scrollX,
+			pageY: p.y + window.scrollY,
+			screenX: p.x,
+			screenY: p.y,
+			radiusX: t.radiusX || 1,
+			radiusY: t.radiusY || 1,
+			rotationAngle: t.rotationAngle || 0,
+			force: t.force || 1,
+		});
+	}
+	function onTouch(evt) {
+		if (evt.__zhSynthetic || !isPortrait()) { return; }
+		var cr = canvasRect();
+		if (!cr) { return; }
+		if (evt.type === 'touchstart' && evt.target !== cr.canvas) { return; }
+		var synth;
 		try {
-			Object.defineProperty(obj, name, { configurable: true, get: function () { return value; } });
-		} catch (e) { /* algunos navegadores no dejan; se sigue */ }
+			var touches = [], changed = [], targetTouches = [];
+			var i;
+			for (i = 0; i < evt.touches.length; i++) { touches.push(makeTouch(evt.touches[i], cr.rect, cr.canvas)); }
+			for (i = 0; i < evt.changedTouches.length; i++) { changed.push(makeTouch(evt.changedTouches[i], cr.rect, cr.canvas)); }
+			for (i = 0; i < evt.targetTouches.length; i++) { targetTouches.push(makeTouch(evt.targetTouches[i], cr.rect, cr.canvas)); }
+			synth = new TouchEvent(evt.type, {
+				touches: touches,
+				changedTouches: changed,
+				targetTouches: targetTouches,
+				bubbles: true,
+				cancelable: true,
+				ctrlKey: evt.ctrlKey, altKey: evt.altKey,
+				shiftKey: evt.shiftKey, metaKey: evt.metaKey,
+			});
+		} catch (e) {
+			// WebKit puede rechazar el constructor Touch: evento plano
+			// con las mismas listas; Godot solo lee campos simples
+			// (changedTouches, clientX/clientY, identifier).
+			var plain = function (list) {
+				var out = [];
+				for (var k = 0; k < list.length; k++) {
+					var t = list[k];
+					var p = mapPoint(t.clientX, t.clientY, cr.rect);
+					out.push({
+						identifier: t.identifier, target: cr.canvas,
+						clientX: p.x, clientY: p.y,
+						pageX: p.x + window.scrollX, pageY: p.y + window.scrollY,
+						screenX: p.x, screenY: p.y,
+						radiusX: t.radiusX || 1, radiusY: t.radiusY || 1,
+						rotationAngle: t.rotationAngle || 0, force: t.force || 1,
+					});
+				}
+				return out;
+			};
+			synth = new Event(evt.type, { bubbles: true, cancelable: true });
+			synth.touches = plain(evt.touches);
+			synth.changedTouches = plain(evt.changedTouches);
+			synth.targetTouches = plain(evt.targetTouches);
+		}
+		synth.__zhSynthetic = true;
+		evt.preventDefault();
+		evt.stopPropagation();
+		cr.canvas.dispatchEvent(synth);
 	}
-	function remapCoords(obj, s) {
-		if (typeof obj.clientX !== 'number' || typeof obj.clientY !== 'number') {
-			return;
-		}
-		if (obj.__zhRemapped) {
-			return;
-		}
-		var p = mapPoint(obj.clientX, obj.clientY, s);
-		setProp(obj, 'clientX', p.x);
-		setProp(obj, 'clientY', p.y);
-		if (typeof obj.pageX === 'number') {
-			setProp(obj, 'pageX', p.x + window.scrollX);
-			setProp(obj, 'pageY', p.y + window.scrollY);
-		}
-		if (typeof obj.screenX === 'number') {
-			setProp(obj, 'screenX', p.x);
-			setProp(obj, 'screenY', p.y);
-		}
-		if (typeof obj.movementX === 'number') {
-			var mx = obj.movementX;
-			var my = obj.movementY;
-			setProp(obj, 'movementX', my * s.w / s.h);
-			setProp(obj, 'movementY', -mx * s.h / s.w);
-		}
-		try { obj.__zhRemapped = true; } catch (e) {}
-	}
-	function onInput(evt) {
-		if (!isPortrait()) {
-			return;
-		}
-		var s = realSize();
-		remapCoords(evt, s);
-		var lists = [evt.touches, evt.changedTouches, evt.targetTouches];
-		for (var i = 0; i < lists.length; i++) {
-			var list = lists[i];
-			if (!list) {
-				continue;
-			}
-			for (var j = 0; j < list.length; j++) {
-				remapCoords(list[j], s);
-			}
-		}
+	function onMouse(evt) {
+		if (evt.__zhSynthetic || !isPortrait()) { return; }
+		var cr = canvasRect();
+		if (!cr) { return; }
+		if (evt.type === 'mousedown' && evt.target !== cr.canvas) { return; }
+		var p = mapPoint(evt.clientX, evt.clientY, cr.rect);
+		var synth = new MouseEvent(evt.type, {
+			clientX: p.x, clientY: p.y,
+			screenX: p.x, screenY: p.y,
+			button: evt.button, buttons: evt.buttons,
+			ctrlKey: evt.ctrlKey, altKey: evt.altKey,
+			shiftKey: evt.shiftKey, metaKey: evt.metaKey,
+			bubbles: true, cancelable: true,
+		});
+		synth.__zhSynthetic = true;
+		evt.preventDefault();
+		evt.stopPropagation();
+		cr.canvas.dispatchEvent(synth);
 	}
 	// Captura en window: corre antes que los listeners de Godot en canvas.
-	var types = [
-		'touchstart', 'touchmove', 'touchend', 'touchcancel',
-		'mousedown', 'mousemove', 'mouseup',
-		'pointerdown', 'pointermove', 'pointerup', 'pointercancel',
-	];
-	for (var i = 0; i < types.length; i++) {
-		window.addEventListener(types[i], onInput, { capture: true, passive: true });
+	var touchTypes = ['touchstart', 'touchmove', 'touchend', 'touchcancel'];
+	for (var i = 0; i < touchTypes.length; i++) {
+		window.addEventListener(touchTypes[i], onTouch, { capture: true, passive: false });
+	}
+	var mouseTypes = ['mousedown', 'mousemove', 'mouseup'];
+	for (var j = 0; j < mouseTypes.length; j++) {
+		window.addEventListener(mouseTypes[j], onMouse, { capture: true, passive: false });
 	}
 })();
 		</script>
@@ -247,7 +304,7 @@ body {
 
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":7151568,"index.wasm":35376909},"focusCanvas":true,"gdextensionLibs":[]};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":8192752,"index.wasm":35376909},"focusCanvas":true,"gdextensionLibs":[]};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 
