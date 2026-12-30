@@ -1,8 +1,8 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="es">
 	<head>
 		<meta charset="utf-8">
-		<meta name="viewport" content="width=device-width, user-scalable=no, initial-scale=1.0">
+		<meta name="viewport" content="width=device-width, user-scalable=no, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
 		<title>ZERO HOUR 2027</title>
 		<style>
 html, body, #canvas {
@@ -11,15 +11,25 @@ html, body, #canvas {
 	border: 0;
 }
 
+html, body {
+	width: 100%;
+	height: 100%;
+	overflow: hidden;
+}
+
 body {
 	color: white;
 	background-color: black;
-	overflow: hidden;
 	touch-action: none;
+	overscroll-behavior: none;
+	-webkit-user-select: none;
+	user-select: none;
+	-webkit-tap-highlight-color: transparent;
 }
 
 #canvas {
 	display: block;
+	touch-action: none;
 }
 
 #canvas:focus {
@@ -75,7 +85,147 @@ body {
 	text-align: center;
 	z-index: 1;
 }
+
+/* ZERO HOUR abre ya girado: en vertical, toda la vista rota 90 grados
+   para verse horizontal completa sin girar el telefono. El script de
+   abajo le dice a Godot que la ventana es horizontal (ancho/alto
+   intercambiados) y remapea los toques a la vista rotada. */
+@media (orientation: portrait) {
+	#canvas {
+		/* !important: Godot pone position/top/left en linea al arrancar */
+		position: absolute !important;
+		left: 50% !important;
+		top: 50% !important;
+		transform: translate(-50%, -50%) rotate(90deg) !important;
+		transform-origin: center center !important;
+	}
+
+	#status {
+		left: 50%;
+		top: 50%;
+		right: auto;
+		bottom: auto;
+		width: 100vh;
+		height: 100vw;
+		transform: translate(-50%, -50%) rotate(90deg);
+		transform-origin: center center;
+	}
+}
 		</style>
+		<script>
+(function () {
+	'use strict';
+	// Dimensiones reales del viewport (sin pasar por los getters de abajo).
+	function realSize() {
+		var vv = window.visualViewport;
+		if (vv && vv.width && vv.height) {
+			return { w: vv.width, h: vv.height };
+		}
+		var de = document.documentElement;
+		return { w: de.clientWidth, h: de.clientHeight };
+	}
+	function isPortrait() {
+		var s = realSize();
+		return s.h > s.w;
+	}
+
+	// Godot mide la ventana con innerWidth/innerHeight: en vertical se los
+	// damos intercambiados para que renderice en horizontal de verdad.
+	var descW = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+	var descH = Object.getOwnPropertyDescriptor(window, 'innerHeight');
+	if (!descW || !descW.get) {
+		descW = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(window), 'innerWidth');
+	}
+	if (!descH || !descH.get) {
+		descH = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(window), 'innerHeight');
+	}
+	if (descW && descW.get && descH && descH.get) {
+		Object.defineProperty(window, 'innerWidth', {
+			configurable: true,
+			get: function () {
+				var s = realSize();
+				return Math.round(s.h > s.w ? s.h : s.w);
+			},
+		});
+		Object.defineProperty(window, 'innerHeight', {
+			configurable: true,
+			get: function () {
+				var s = realSize();
+				return Math.round(s.h > s.w ? s.w : s.h);
+			},
+		});
+	}
+
+	// Remapeo de entrada a la vista rotada 90 grados (sentido horario).
+	// Pantalla vertical real W x H; el lienzo horizontal mide H x W y al
+	// rotarlo, el punto del lienzo (u, v) se ve en pantalla en
+	// (W - v, u). Godot calcula la posicion como
+	// (clientX - rect.x) * canvas.width / rect.width, con rect = pantalla
+	// completa vertical; despejando, el clientX/Y virtual que le damos es:
+	//   clientX' = clientY * W / H
+	//   clientY' = (W - clientX) * H / W
+	function mapPoint(x, y, s) {
+		return { x: y * s.w / s.h, y: (s.w - x) * s.h / s.w };
+	}
+	function setProp(obj, name, value) {
+		try {
+			Object.defineProperty(obj, name, { configurable: true, get: function () { return value; } });
+		} catch (e) { /* algunos navegadores no dejan; se sigue */ }
+	}
+	function remapCoords(obj, s) {
+		if (typeof obj.clientX !== 'number' || typeof obj.clientY !== 'number') {
+			return;
+		}
+		if (obj.__zhRemapped) {
+			return;
+		}
+		var p = mapPoint(obj.clientX, obj.clientY, s);
+		setProp(obj, 'clientX', p.x);
+		setProp(obj, 'clientY', p.y);
+		if (typeof obj.pageX === 'number') {
+			setProp(obj, 'pageX', p.x + window.scrollX);
+			setProp(obj, 'pageY', p.y + window.scrollY);
+		}
+		if (typeof obj.screenX === 'number') {
+			setProp(obj, 'screenX', p.x);
+			setProp(obj, 'screenY', p.y);
+		}
+		if (typeof obj.movementX === 'number') {
+			var mx = obj.movementX;
+			var my = obj.movementY;
+			setProp(obj, 'movementX', my * s.w / s.h);
+			setProp(obj, 'movementY', -mx * s.h / s.w);
+		}
+		try { obj.__zhRemapped = true; } catch (e) {}
+	}
+	function onInput(evt) {
+		if (!isPortrait()) {
+			return;
+		}
+		var s = realSize();
+		remapCoords(evt, s);
+		var lists = [evt.touches, evt.changedTouches, evt.targetTouches];
+		for (var i = 0; i < lists.length; i++) {
+			var list = lists[i];
+			if (!list) {
+				continue;
+			}
+			for (var j = 0; j < list.length; j++) {
+				remapCoords(list[j], s);
+			}
+		}
+	}
+	// Captura en window: corre antes que los listeners de Godot en canvas.
+	var types = [
+		'touchstart', 'touchmove', 'touchend', 'touchcancel',
+		'mousedown', 'mousemove', 'mouseup',
+		'pointerdown', 'pointermove', 'pointerup', 'pointercancel',
+	];
+	for (var i = 0; i < types.length; i++) {
+		window.addEventListener(types[i], onInput, { capture: true, passive: true });
+	}
+})();
+		</script>
 		<link id="-gd-engine-icon" rel="icon" type="image/png" href="index.icon.png" />
 <link rel="apple-touch-icon" href="index.apple-touch-icon.png"/>
 
@@ -97,7 +247,7 @@ body {
 
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":7151584,"index.wasm":35376909},"focusCanvas":true,"gdextensionLibs":[]};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":7151568,"index.wasm":35376909},"focusCanvas":true,"gdextensionLibs":[]};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 
@@ -194,6 +344,6 @@ const engine = new Engine(GODOT_CONFIG);
 	}
 }());
 		</script>
-	<div id="rotate" style="display:none;position:fixed;inset:0;background:#05070d;color:#ffd23f;z-index:99;align-items:center;justify-content:center;text-align:center;font:700 28px sans-serif;padding:24px">📱 GIRA TU TELÉFONO<br><span style="font-size:18px;color:#fff">ZERO HOUR se juega en horizontal</span></div><script>function r(){document.getElementById('rotate').style.display=(innerHeight>innerWidth)?'flex':'none'}addEventListener('resize',r);r()</script></body>
+	</body>
 </html>
 
